@@ -67,11 +67,25 @@ void InitHooks(bool abGECK) {
 		uiOrthoReturnAddr = 0xC074DA;
 }
 
+bool IsHDREnabled() {
+	bool* pHDREnabled = reinterpret_cast<bool*>(0x11F941E);
+	return *pHDREnabled;
+}
+
+void NVSEMessageHandler(NVSEMessagingInterface::Message* apMessage) {
+	// At the time of writing, DeferredInit is not sent in GECK.
+	if (apMessage->type == NVSEMessagingInterface::kMessage_DeferredInit) {
+		if (!IsHDREnabled()) {
+			MessageBox(NULL, "LOD Flicker Fix requires HDR rendering to be enabled.\nPlease enable it in the Launcher settings.\n\nIf you use Mod Organizer 2, run the Launcher through Mod Organizer 2.", "LOD Flicker Fix", MB_OK | MB_ICONERROR);
+			ExitProcess(0);
+		}
+	}
+}
 
 EXTERN_DLL_EXPORT bool NVSEPlugin_Query(const NVSEInterface* nvse, PluginInfo* info) {
 	info->infoVersion = PluginInfo::kInfoVersion;
 	info->name = "LOD Flicker Fix";
-	info->version = 110;
+	info->version = 121;
 	return true;
 }
 
@@ -89,6 +103,12 @@ EXTERN_DLL_EXPORT bool NVSEPlugin_Load(NVSEInterface* nvse) {
 			ExitProcess(0);
 		}
 		else {
+			if (!nvse->isEditor) {
+				NVSEMessagingInterface* pMsgMgr = static_cast<NVSEMessagingInterface*>(nvse->QueryInterface(kInterface_Messaging));
+				if (pMsgMgr) {
+					pMsgMgr->RegisterListener(nvse->GetPluginHandle(), "NVSE", NVSEMessageHandler);
+				}
+			}
 			InitHooks(nvse->isEditor);
 		}
 	}
