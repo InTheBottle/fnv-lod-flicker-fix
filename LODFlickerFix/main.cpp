@@ -71,7 +71,7 @@ void InitHooks(bool abGECK) {
 EXTERN_DLL_EXPORT bool NVSEPlugin_Query(const NVSEInterface* nvse, PluginInfo* info) {
 	info->infoVersion = PluginInfo::kInfoVersion;
 	info->name = "LOD Flicker Fix";
-	info->version = 110;
+	info->version = 121;
 	return true;
 }
 
