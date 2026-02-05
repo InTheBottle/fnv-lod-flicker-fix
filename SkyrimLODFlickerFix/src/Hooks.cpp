@@ -2,6 +2,7 @@
 #include <d3d11.h>
 #include <DirectXMath.h>
 #include <mutex>
+#include <unordered_map>
 
 namespace Hooks
 {
@@ -10,8 +11,8 @@ namespace Hooks
     // =========================================================================
     
     // UpdateGPUCameraData_Finalise - where we modify projection matrix
-    // SE: 75711, AE: 77556
-    constexpr REL::RelocationID UpdateGPUCameraData_ID(75711, 77556);
+    // SE: 75711, AE: 75711 (same ID, different address)
+    constexpr REL::RelocationID UpdateGPUCameraData_ID(75711, 75711);
     
     // =========================================================================
     // Structures matching game layout
@@ -82,9 +83,20 @@ namespace Hooks
         UINT8 Stencil);
     static ClearDepthStencilView_t g_OriginalClearDepthStencilView = nullptr;
     
-    // ID3D11DeviceContext vtable index for ClearDepthStencilView
-    // From d3d11.h: ClearDepthStencilView is method 53 in ID3D11DeviceContext
+    typedef void (STDMETHODCALLTYPE *OMSetDepthStencilState_t)(
+        ID3D11DeviceContext* This,
+        ID3D11DepthStencilState* pDepthStencilState,
+        UINT StencilRef);
+    static OMSetDepthStencilState_t g_OriginalOMSetDepthStencilState = nullptr;
+    
+    // ID3D11DeviceContext vtable indices
+    // From d3d11.h interface definition
     constexpr int ClearDepthStencilView_VTableIndex = 53;
+    constexpr int OMSetDepthStencilState_VTableIndex = 36;
+    
+    // Cache for swapped depth stencil states (original -> reversed)
+    static std::unordered_map<ID3D11DepthStencilState*, ID3D11DepthStencilState*> g_DepthStateCache;
+    static std::mutex g_DepthStateCacheMutex;
     
     // =========================================================================
     // ClearDepthStencilView hook - changes 1.0 to 0.0 for reverse-Z
@@ -100,8 +112,87 @@ namespace Hooks
         // For reverse-Z: clear to 0.0 instead of 1.0
         FLOAT reverseDepth = (Depth == 1.0f) ? 0.0f : Depth;
         
+        static bool logOnce = true;
+        if (logOnce) {
+            SKSE::log::info("ClearDepthStencilView hook called! Depth {} -> {}", Depth, reverseDepth);
+            logOnce = false;
+        }
+        
         if (g_OriginalClearDepthStencilView) {
             g_OriginalClearDepthStencilView(This, pDepthStencilView, ClearFlags, reverseDepth, Stencil);
+        }
+    }
+    
+    // =========================================================================
+    // Helper: Reverse depth comparison function
+    // =========================================================================
+    
+    static D3D11_COMPARISON_FUNC ReverseDepthFunc(D3D11_COMPARISON_FUNC func)
+    {
+        switch (func) {
+            case D3D11_COMPARISON_LESS:          return D3D11_COMPARISON_GREATER;
+            case D3D11_COMPARISON_LESS_EQUAL:    return D3D11_COMPARISON_GREATER_EQUAL;
+            case D3D11_COMPARISON_GREATER:       return D3D11_COMPARISON_LESS;
+            case D3D11_COMPARISON_GREATER_EQUAL: return D3D11_COMPARISON_LESS_EQUAL;
+            default:                             return func; // NEVER, ALWAYS, EQUAL, NOT_EQUAL unchanged
+        }
+    }
+    
+    // =========================================================================
+    // OMSetDepthStencilState hook - swap depth comparison functions
+    // =========================================================================
+    
+    void STDMETHODCALLTYPE hk_OMSetDepthStencilState(
+        ID3D11DeviceContext* This,
+        ID3D11DepthStencilState* pDepthStencilState,
+        UINT StencilRef)
+    {
+        if (!pDepthStencilState || !g_Device) {
+            if (g_OriginalOMSetDepthStencilState) {
+                g_OriginalOMSetDepthStencilState(This, pDepthStencilState, StencilRef);
+            }
+            return;
+        }
+        
+        ID3D11DepthStencilState* reversedState = nullptr;
+        
+        // Check cache first
+        {
+            std::lock_guard<std::mutex> lock(g_DepthStateCacheMutex);
+            auto it = g_DepthStateCache.find(pDepthStencilState);
+            if (it != g_DepthStateCache.end()) {
+                reversedState = it->second;
+            }
+        }
+        
+        // Create reversed state if not cached
+        if (!reversedState) {
+            D3D11_DEPTH_STENCIL_DESC desc;
+            pDepthStencilState->GetDesc(&desc);
+            
+            // Reverse the depth comparison function
+            D3D11_COMPARISON_FUNC originalFunc = desc.DepthFunc;
+            desc.DepthFunc = ReverseDepthFunc(desc.DepthFunc);
+            
+            static bool logOnce = true;
+            if (logOnce && originalFunc != desc.DepthFunc) {
+                SKSE::log::info("OMSetDepthStencilState: Reversed {} -> {}", 
+                    (int)originalFunc, (int)desc.DepthFunc);
+                logOnce = false;
+            }
+            
+            HRESULT hr = g_Device->CreateDepthStencilState(&desc, &reversedState);
+            if (SUCCEEDED(hr) && reversedState) {
+                std::lock_guard<std::mutex> lock(g_DepthStateCacheMutex);
+                g_DepthStateCache[pDepthStencilState] = reversedState;
+            } else {
+                // Fallback to original if creation failed
+                reversedState = pDepthStencilState;
+            }
+        }
+        
+        if (g_OriginalOMSetDepthStencilState) {
+            g_OriginalOMSetDepthStencilState(This, reversedState, StencilRef);
         }
     }
     
@@ -120,28 +211,37 @@ namespace Hooks
         // Get the vtable pointer
         void** vtable = *reinterpret_cast<void***>(g_Context);
         
-        // Store original function
+        // Store original functions
         g_OriginalClearDepthStencilView = reinterpret_cast<ClearDepthStencilView_t>(
             vtable[ClearDepthStencilView_VTableIndex]);
+        g_OriginalOMSetDepthStencilState = reinterpret_cast<OMSetDepthStencilState_t>(
+            vtable[OMSetDepthStencilState_VTableIndex]);
         
         SKSE::log::info("  Original ClearDepthStencilView: {:p}", (void*)g_OriginalClearDepthStencilView);
+        SKSE::log::info("  Original OMSetDepthStencilState: {:p}", (void*)g_OriginalOMSetDepthStencilState);
         
-        // Make vtable writable
+        // Make vtable writable for both entries
         DWORD oldProtect;
-        if (!VirtualProtect(&vtable[ClearDepthStencilView_VTableIndex], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        if (!VirtualProtect(&vtable[OMSetDepthStencilState_VTableIndex], 
+            (ClearDepthStencilView_VTableIndex - OMSetDepthStencilState_VTableIndex + 1) * sizeof(void*), 
+            PAGE_EXECUTE_READWRITE, &oldProtect)) {
             SKSE::log::error("Failed to change vtable protection!");
             return;
         }
         
-        // Replace vtable entry
+        // Replace vtable entries
         vtable[ClearDepthStencilView_VTableIndex] = reinterpret_cast<void*>(hk_ClearDepthStencilView);
+        vtable[OMSetDepthStencilState_VTableIndex] = reinterpret_cast<void*>(hk_OMSetDepthStencilState);
         
         // Restore protection
-        VirtualProtect(&vtable[ClearDepthStencilView_VTableIndex], sizeof(void*), oldProtect, &oldProtect);
+        VirtualProtect(&vtable[OMSetDepthStencilState_VTableIndex], 
+            (ClearDepthStencilView_VTableIndex - OMSetDepthStencilState_VTableIndex + 1) * sizeof(void*), 
+            oldProtect, &oldProtect);
         
         g_VtableHooked = true;
         
-        SKSE::log::info("  ClearDepthStencilView hooked for reverse-Z depth clear");
+        SKSE::log::info("  ClearDepthStencilView hooked (depth clear 1.0 -> 0.0)");
+        SKSE::log::info("  OMSetDepthStencilState hooked (LESS -> GREATER, etc.)");
     }
     
     // =========================================================================
@@ -230,33 +330,38 @@ namespace Hooks
             // Debug logging (once)
             if (g_DebugLogOnce) {
                 SKSE::log::info("=== ReverseZ Debug Info ===");
+                SKSE::log::info("UpdateGPUCameraData hook called!");
                 SKSE::log::info("Camera frustum: near={}, far={}", cameraNear, cameraFar);
-                SKSE::log::info("Original projMat[2][2]={}, projMat[3][2]={}", 
-                    a2->projMat.m[2][2], a2->projMat.m[3][2]);
-                SKSE::log::info("viewDepthRange before: x={}, y={}", 
+                SKSE::log::info("projMat row 2: [{}, {}, {}, {}]", 
+                    a2->projMat.m[2][0], a2->projMat.m[2][1], a2->projMat.m[2][2], a2->projMat.m[2][3]);
+                SKSE::log::info("projMat row 3: [{}, {}, {}, {}]", 
+                    a2->projMat.m[3][0], a2->projMat.m[3][1], a2->projMat.m[3][2], a2->projMat.m[3][3]);
+                SKSE::log::info("viewDepthRange: x={}, y={}", 
                     a2->viewDepthRange.x, a2->viewDepthRange.y);
                 g_DebugLogOnce = false;
             }
             
-            if (g_ModifyProjectionMatrix) {
-                // Transpose to row-major for modification
-                a2->projMat = a2->projMat.Transpose();
-                a2->projMatrixUnjittered = a2->projMatrixUnjittered.Transpose();
-                a2->viewMat = a2->viewMat.Transpose();
+            if (g_ModifyProjectionMatrix && cameraNear > 0.0f && cameraFar > cameraNear) {
+                float fInvFmN = 1.0f / (cameraFar - cameraNear);
                 
-                // Apply reverse Z to projection matrices
-                ApplyReverseZToMatrix(a2->projMat, cameraNear, cameraFar);
-                ApplyReverseZToMatrix(a2->projMatrixUnjittered, cameraNear, cameraFar);
+                // Reverse-Z projection: _33 = -n/(f-n), _43 = fn/(f-n)
+                float new_33 = -(cameraNear * fInvFmN);
+                float new_43 = cameraNear * cameraFar * fInvFmN;
                 
-                // Recalculate view-projection matrices
-                a2->viewProjMat = MatrixMultiply(a2->viewMat, a2->projMat);
-                a2->viewProjMatrixUnjittered = MatrixMultiply(a2->viewMat, a2->projMatrixUnjittered);
+                // Apply to projection matrices only
+                // Community Shaders uses _33 and _43 notation, we'll try both layouts
+                // Row-major: m[2][2] = _33, m[3][2] = _43
+                // Column-major: m[2][2] = _33, m[2][3] = _43
                 
-                // Transpose back to column-major
-                a2->projMat = a2->projMat.Transpose();
-                a2->projMatrixUnjittered = a2->projMatrixUnjittered.Transpose();
-                a2->viewProjMat = a2->viewProjMat.Transpose();
-                a2->viewProjMatrixUnjittered = a2->viewProjMatrixUnjittered.Transpose();
+                // Try row-major (standard DirectX convention)
+                a2->projMat.m[2][2] = new_33;
+                a2->projMat.m[3][2] = new_43;
+                
+                a2->projMatrixUnjittered.m[2][2] = new_33;
+                a2->projMatrixUnjittered.m[3][2] = new_43;
+                
+                // Don't modify viewProjMat directly - it needs proper matrix multiply
+                // The game will use these modified projection matrices
             }
             
             // Update depth range for reverse Z
@@ -301,7 +406,9 @@ namespace Hooks
         SKSE::log::info("===========================================");
         SKSE::log::info("LOD Flicker Fix hooks installed!");
         SKSE::log::info("  - UpdateGPUCameraData hooked (projection matrix)");
-        SKSE::log::info("  - D3D11 ClearDepthStencilView will be hooked on first frame");
+        SKSE::log::info("  - D3D11 vtable hooks will install on first frame:");
+        SKSE::log::info("    - ClearDepthStencilView (depth clear 1.0 -> 0.0)");
+        SKSE::log::info("    - OMSetDepthStencilState (LESS -> GREATER)");
         SKSE::log::info("===========================================");
     }
 }
