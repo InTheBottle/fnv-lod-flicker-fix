@@ -1,0 +1,10 @@
+{
+    "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+    "name": "skyrimlodflickerfix",
+    "version-string": "1.0.0",
+    "description": "Reversed depth buffer (Reverse-Z) LOD flicker fix for Skyrim SE/AE/VR",
+    "license": "MIT",
+    "dependencies": [
+        "commonlibsse-ng"
+    ]
+}
